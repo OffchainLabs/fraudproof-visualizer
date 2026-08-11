@@ -6,8 +6,8 @@ A single-page visualizer for Arbitrum BoLD challenges. It replays on-chain `Chal
 
 ## What it can be used for
 
-- Learning how the BoLD challenge protocol works step by step, with real on-chain logs
 - Inspecting an ongoing or past challenge on any network: pick a preset (Ethereum, Arbitrum One, Sepolia testnets) or plug in a custom RPC and challenge manager address
+- Learning how the BoLD challenge protocol works step by step, with real on-chain logs
 - Sharing a pre-configured view via query parameters: `?rpc=<url>&cm=<address>&fromBlock=<block>`
 
 ## Usage
