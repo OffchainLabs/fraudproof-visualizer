@@ -79,6 +79,12 @@
       .cm-status.ok {
         color: #4cd5a7;
       }
+      .controls label.hidden {
+        display: none;
+      }
+      .controls input[type="text"].short {
+        width: 140px;
+      }
       .controls button[disabled] {
         opacity: 0.5;
         cursor: not-allowed;
@@ -509,7 +515,7 @@
       <header>
         <h1>Challenge Manager Flow (On-chain Logs)</h1>
         <p>
-          Replay of real logs from Arbitrum Sepolia for ChallengeManager
+          Replay of real logs from <span id="networkName">Arbitrum Sepolia</span> for ChallengeManager
           <a
             id="cmLink"
             class="tx-link"
@@ -523,8 +529,28 @@
       <section class="controls">
         <div class="controls-row">
           <label>
-            Challenge Manager (Arb Sepolia)
-            <input type="text" id="cmInput" placeholder="0x... (Arb Sepolia address)" value="0x108977eBa2d1Cf66f8B11668A2434026E518d163" />
+            Network
+            <select id="networkSelect">
+              <option value="https://ethereum-rpc.publicnode.com">Ethereum Mainnet</option>
+              <option value="https://ethereum-sepolia-rpc.publicnode.com">Ethereum Sepolia</option>
+              <option value="https://arb1.arbitrum.io/rpc">Arbitrum One</option>
+              <option value="https://sepolia-rollup.arbitrum.io/rpc" selected>Arbitrum Sepolia</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+          <label id="rpcField" class="hidden">
+            RPC URL
+            <input type="text" id="rpcInput" placeholder="https://... (endpoint must allow CORS)" />
+          </label>
+          <label>
+            From Block
+            <input type="text" id="fromBlockInput" class="short" placeholder="0 (optional)" />
+          </label>
+        </div>
+        <div class="controls-row">
+          <label>
+            Challenge Manager
+            <input type="text" id="cmInput" placeholder="0x..." value="0x108977eBa2d1Cf66f8B11668A2434026E518d163" />
           </label>
           <button id="cmApplyBtn">Apply</button>
           <span id="cmStatus" class="cm-status"></span>
@@ -594,9 +620,26 @@
     <script src="./vendor/d3.v7.min.js"></script>
     <script>
       (() => {
-        const RPC_URL =
-          "https://sepolia-rollup.arbitrum.io/rpc";
+        const KNOWN_CHAINS = {
+          1: { name: "Ethereum Mainnet", explorer: "https://etherscan.io" },
+          11155111: { name: "Ethereum Sepolia", explorer: "https://sepolia.etherscan.io" },
+          42161: { name: "Arbitrum One", explorer: "https://arbiscan.io" },
+          42170: { name: "Arbitrum Nova", explorer: "https://nova.arbiscan.io" },
+          421614: { name: "Arbitrum Sepolia", explorer: "https://sepolia.arbiscan.io" },
+          8453: { name: "Base", explorer: "https://basescan.org" },
+          84532: { name: "Base Sepolia", explorer: "https://sepolia.basescan.org" },
+        };
+        let RPC_URL = "https://sepolia-rollup.arbitrum.io/rpc";
         let CHALLENGE_MANAGER = "0x108977eBa2d1Cf66f8B11668A2434026E518d163";
+        let FROM_BLOCK = "0x0";
+        let currentChainId = null;
+
+        const explorerBase = () => KNOWN_CHAINS[currentChainId]?.explorer || null;
+        const txUrl = (hash) => (explorerBase() ? `${explorerBase()}/tx/${hash}` : null);
+        const addressUrl = (addr) => (explorerBase() ? `${explorerBase()}/address/${addr}` : null);
+        const networkLabel = () =>
+          KNOWN_CHAINS[currentChainId]?.name ||
+          (currentChainId ? `chain ID ${currentChainId}` : "the configured network");
 
         const EDGE_ADDED_TOPIC =
           "0xaa4b66b1ce938c06e2a3f8466bae10ef62e747630e3859889f4719fc6427b5a4";
@@ -678,6 +721,11 @@
           cmApplyBtn: document.getElementById("cmApplyBtn"),
           cmStatus: document.getElementById("cmStatus"),
           cmLink: document.getElementById("cmLink"),
+          networkSelect: document.getElementById("networkSelect"),
+          rpcField: document.getElementById("rpcField"),
+          rpcInput: document.getElementById("rpcInput"),
+          fromBlockInput: document.getElementById("fromBlockInput"),
+          networkName: document.getElementById("networkName"),
         };
 
         const toHex = (value) => `0x${value.toString(16)}`;
@@ -729,6 +777,44 @@
           return payload.result;
         }
 
+        async function getLogsAuto(baseFilter, onProgress) {
+          try {
+            return await rpcCall("eth_getLogs", [
+              { ...baseFilter, fromBlock: FROM_BLOCK, toBlock: "latest" },
+            ]);
+          } catch (primaryError) {
+            const from = Number(BigInt(FROM_BLOCK));
+            // Chunked scanning from genesis would take thousands of requests.
+            if (from === 0) throw primaryError;
+            const latest = parseInt(await rpcCall("eth_blockNumber", []), 16);
+            const logs = [];
+            let chunk = 50000;
+            let requests = 0;
+            let start = from;
+            while (start <= latest) {
+              if (requests >= 500) {
+                throw new Error(
+                  "Too many chunked eth_getLogs requests — use an RPC with larger range limits or a later From Block"
+                );
+              }
+              const end = Math.min(start + chunk - 1, latest);
+              try {
+                requests += 1;
+                const part = await rpcCall("eth_getLogs", [
+                  { ...baseFilter, fromBlock: toHex(start), toBlock: toHex(end) },
+                ]);
+                logs.push(...part);
+                start = end + 1;
+                if (onProgress) onProgress(Math.min(start, latest), latest);
+              } catch (error) {
+                if (chunk <= 500) throw error;
+                chunk = Math.max(500, Math.floor(chunk / 5));
+              }
+            }
+            return logs;
+          }
+        }
+
         async function fetchTxFrom(txHash) {
           const result = await rpcCall("eth_getTransactionByHash", [normalizeHex(txHash)]);
           if (!result || !result.from) return null;
@@ -767,14 +853,10 @@
 
         async function fetchEdgeAddedLog(edgeId) {
           const id = normalizeHex(edgeId);
-          const logs = await rpcCall("eth_getLogs", [
-            {
-              fromBlock: "0x0",
-              toBlock: "latest",
-              address: CHALLENGE_MANAGER,
-              topics: [EDGE_ADDED_TOPIC, id],
-            },
-          ]);
+          const logs = await getLogsAuto({
+            address: CHALLENGE_MANAGER,
+            topics: [EDGE_ADDED_TOPIC, id],
+          });
           if (!logs || logs.length === 0) return null;
           // edgeId is unique, but be defensive
           logs.sort(
@@ -1615,9 +1697,7 @@
             node.edges.forEach((edge) => {
               const edgeAdded = edgeAddedById.get(normalizeHex(edge.id));
               const txHash = edgeAdded?.txHash ? normalizeHex(edgeAdded.txHash) : null;
-              const txLink = txHash
-                ? `https://sepolia.arbiscan.io/tx/${txHash}`
-                : null;
+              const txLink = txHash ? txUrl(txHash) : null;
               const edgeStatus = state.edges.get(edge.id);
               const isLayerZero = edgeStatus?.isLayerZero === true;
               let status = "Active";
@@ -1648,7 +1728,9 @@
                           8,
                           6
                         )}</a>`
-                      : "-"
+                      : txHash
+                        ? `<span class="copy-text">${shortHex(txHash, 8, 6)}</span><button class="copy-btn" data-copy="${txHash}">Copy</button>`
+                        : "-"
                   }</div>
                   <div class="edge-item-detail">LayerZero: ${isLayerZero ? "Yes" : "No"}</div>
                   <div class="edge-item-detail">Staker: ${staker}</div>
@@ -2112,35 +2194,83 @@
           return true;
         }
 
-        elements.cmApplyBtn.addEventListener("click", async () => {
+        function selectedRpcUrl() {
+          const preset = elements.networkSelect.value;
+          return preset === "custom" ? elements.rpcInput.value.trim() : preset;
+        }
+
+        function updateHeader() {
+          elements.networkName.textContent = networkLabel();
+          elements.cmLink.textContent = CHALLENGE_MANAGER;
+          const url = addressUrl(CHALLENGE_MANAGER);
+          if (url) elements.cmLink.setAttribute("href", url);
+          else elements.cmLink.removeAttribute("href");
+        }
+
+        async function applyFromInputs() {
           const address = elements.cmInput.value.trim();
+          const rpcUrl = selectedRpcUrl();
+          const fromBlockRaw = elements.fromBlockInput.value.trim();
           if (!/^0x[0-9a-fA-F]{40}$/.test(address)) {
             elements.cmInput.className = "invalid";
             elements.cmStatus.textContent = "Invalid address format";
             elements.cmStatus.className = "cm-status error";
             return;
           }
+          if (!/^https?:\/\/.+/.test(rpcUrl)) {
+            elements.cmStatus.textContent = "Invalid RPC URL";
+            elements.cmStatus.className = "cm-status error";
+            return;
+          }
+          if (fromBlockRaw && !/^\d+$/.test(fromBlockRaw)) {
+            elements.cmStatus.textContent = "From block must be a decimal block number";
+            elements.cmStatus.className = "cm-status error";
+            return;
+          }
           elements.cmInput.className = "validating";
-          elements.cmStatus.textContent = "Validating...";
+          elements.cmStatus.textContent = "Connecting to RPC...";
           elements.cmStatus.className = "cm-status";
           elements.cmApplyBtn.disabled = true;
+          const prevRpc = RPC_URL;
+          const prevChainId = currentChainId;
           try {
-            await validateChallengeManager(address);
+            RPC_URL = rpcUrl;
+            try {
+              currentChainId = parseInt(await rpcCall("eth_chainId", []), 16);
+            } catch (err) {
+              throw new Error(
+                "RPC unreachable (check the URL and that the endpoint allows CORS): " + (err?.message || err)
+              );
+            }
+            elements.cmStatus.textContent = "Validating challenge manager...";
+            try {
+              await validateChallengeManager(address);
+            } catch (err) {
+              throw new Error("Not a valid challenge manager: " + (err?.message || err));
+            }
             elements.cmStatus.textContent = "Fetching logs from RPC...";
             CHALLENGE_MANAGER = address;
-            elements.cmLink.href = `https://sepolia.arbiscan.io/address/${address}`;
-            elements.cmLink.textContent = address;
+            FROM_BLOCK = fromBlockRaw ? toHex(BigInt(fromBlockRaw)) : "0x0";
+            updateHeader();
             await loadEvents();
             elements.cmInput.className = "valid";
             elements.cmStatus.textContent = "Valid challenge manager";
             elements.cmStatus.className = "cm-status ok";
           } catch (err) {
+            RPC_URL = prevRpc;
+            currentChainId = prevChainId;
             elements.cmInput.className = "invalid";
-            elements.cmStatus.textContent = "Not a valid challenge manager: " + err.message;
+            elements.cmStatus.textContent = err.message;
             elements.cmStatus.className = "cm-status error";
           } finally {
             elements.cmApplyBtn.disabled = false;
           }
+        }
+
+        elements.cmApplyBtn.addEventListener("click", applyFromInputs);
+
+        elements.networkSelect.addEventListener("change", () => {
+          elements.rpcField.classList.toggle("hidden", elements.networkSelect.value !== "custom");
         });
 
         document.addEventListener("click", async (event) => {
@@ -2178,13 +2308,9 @@
           derivedRangeLoading = false;
           renderAll();
           try {
-            const logs = await rpcCall("eth_getLogs", [
-              {
-                fromBlock: "0x0",
-                toBlock: "latest",
-                address: CHALLENGE_MANAGER,
-              },
-            ]);
+            const logs = await getLogsAuto({ address: CHALLENGE_MANAGER }, (scanned, latest) => {
+              elements.cmStatus.textContent = `Scanning logs: block ${scanned.toLocaleString()} of ${latest.toLocaleString()}`;
+            });
             const filtered = logs.filter((log) => {
               const topic0 = normalizeHex(log.topics?.[0]);
               return (
@@ -2236,7 +2362,11 @@
             });
             loadTxFroms(txHashes);
           } catch (error) {
-            loadError = error?.message || "Unknown error";
+            const hint =
+              FROM_BLOCK === "0x0"
+                ? ' (some RPCs limit eth_getLogs ranges — try setting "From Block" to the block where the challenge manager was deployed)'
+                : "";
+            loadError = (error?.message || "Unknown error") + hint;
           } finally {
             isLoading = false;
             currentIndex = events.length ? -1 : -1;
@@ -2244,8 +2374,27 @@
           }
         }
 
+        (() => {
+          const params = new URLSearchParams(window.location.search);
+          const rpc = params.get("rpc");
+          const cm = params.get("cm");
+          const fromBlock = params.get("fromBlock");
+          if (cm) elements.cmInput.value = cm.trim();
+          if (fromBlock) elements.fromBlockInput.value = fromBlock.trim();
+          if (rpc) {
+            const isPreset = Array.from(elements.networkSelect.options).some((o) => o.value === rpc);
+            if (isPreset) {
+              elements.networkSelect.value = rpc;
+            } else {
+              elements.networkSelect.value = "custom";
+              elements.rpcInput.value = rpc;
+              elements.rpcField.classList.remove("hidden");
+            }
+          }
+        })();
+
         renderAll();
-        loadEvents();
+        applyFromInputs();
       })();
     </script>
   </body>
