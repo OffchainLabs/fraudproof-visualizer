@@ -730,6 +730,26 @@
 
         const toHex = (value) => `0x${value.toString(16)}`;
         const normalizeHex = (value) => `0x${String(value || "").replace(/^0x/, "").toLowerCase()}`;
+        const escapeHtml = (value) =>
+          String(value).replace(/[&<>"']/g, (ch) => ({
+            "&": "&amp;",
+            "<": "&lt;",
+            ">": "&gt;",
+            '"': "&quot;",
+            "'": "&#39;",
+          })[ch]);
+        // RPC responses are untrusted input: only strictly-hex fields may reach innerHTML.
+        const isHexWord = (value) => typeof value === "string" && /^0x[0-9a-fA-F]{64}$/.test(value);
+        const isHexData = (value) => typeof value === "string" && /^0x[0-9a-fA-F]*$/.test(value);
+        const isHexQuantity = (value) => typeof value === "string" && /^0x[0-9a-fA-F]+$/.test(value);
+        const isValidLog = (log) =>
+          !!log &&
+          Array.isArray(log.topics) &&
+          log.topics.every(isHexWord) &&
+          isHexData(log.data || "0x") &&
+          isHexWord(log.transactionHash) &&
+          isHexQuantity(log.blockNumber) &&
+          isHexQuantity(log.logIndex);
         const strip0x = (value) => String(value || "").replace(/^0x/, "");
         const shortHex = (value, lead = 6, tail = 4) => {
           const hex = normalizeHex(value);
@@ -817,7 +837,7 @@
 
         async function fetchTxFrom(txHash) {
           const result = await rpcCall("eth_getTransactionByHash", [normalizeHex(txHash)]);
-          if (!result || !result.from) return null;
+          if (!result || typeof result.from !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(result.from)) return null;
           return normalizeHex(result.from);
         }
 
@@ -857,14 +877,15 @@
             address: CHALLENGE_MANAGER,
             topics: [EDGE_ADDED_TOPIC, id],
           });
-          if (!logs || logs.length === 0) return null;
+          const validLogs = (logs || []).filter(isValidLog);
+          if (validLogs.length === 0) return null;
           // edgeId is unique, but be defensive
-          logs.sort(
+          validLogs.sort(
             (a, b) =>
               parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16) ||
               parseInt(a.logIndex, 16) - parseInt(b.logIndex, 16)
           );
-          const decoded = decodeLog(logs[0]);
+          const decoded = decodeLog(validLogs[0]);
           return decoded?.type === "EdgeAdded" ? decoded : null;
         }
 
@@ -1661,7 +1682,7 @@
         function renderNodeDetailsPlaceholder(message) {
           if (!elements.nodeDetails) return;
           elements.nodeDetails.innerHTML = message
-            ? `<p>${message}</p>`
+            ? `<p>${escapeHtml(message)}</p>`
             : "<p>Click a node to view details.</p>";
         }
 
@@ -2021,7 +2042,7 @@
             return;
           }
           if (loadError) {
-            elements.edgeDetails.innerHTML = `<p>Failed to load logs: ${loadError}</p>`;
+            elements.edgeDetails.innerHTML = `<p>Failed to load logs: ${escapeHtml(loadError)}</p>`;
             return;
           }
           const edge = state.edges.get(state.activeEdgeId);
@@ -2072,7 +2093,7 @@
             return;
           }
           if (loadError) {
-            elements.eventLog.innerHTML = `<li>Failed to load logs: ${loadError}</li>`;
+            elements.eventLog.innerHTML = `<li>Failed to load logs: ${escapeHtml(loadError)}</li>`;
             return;
           }
           state.appliedEvents.forEach((ev, index) => {
@@ -2311,7 +2332,7 @@
             const logs = await getLogsAuto({ address: CHALLENGE_MANAGER }, (scanned, latest) => {
               elements.cmStatus.textContent = `Scanning logs: block ${scanned.toLocaleString()} of ${latest.toLocaleString()}`;
             });
-            const filtered = logs.filter((log) => {
+            const filtered = logs.filter(isValidLog).filter((log) => {
               const topic0 = normalizeHex(log.topics?.[0]);
               return (
                 topic0 === EDGE_ADDED_TOPIC ||
@@ -2374,7 +2395,7 @@
           }
         }
 
-        (() => {
+        const autoApply = (() => {
           const params = new URLSearchParams(window.location.search);
           const rpc = params.get("rpc");
           const cm = params.get("cm");
@@ -2389,12 +2410,22 @@
               elements.networkSelect.value = "custom";
               elements.rpcInput.value = rpc;
               elements.rpcField.classList.remove("hidden");
+              // Never connect to a custom RPC straight from a shared link.
+              return false;
             }
           }
+          return true;
         })();
 
-        renderAll();
-        applyFromInputs();
+        if (autoApply) {
+          renderAll();
+          applyFromInputs();
+        } else {
+          isLoading = false;
+          elements.cmStatus.textContent =
+            "Custom RPC from URL — review it and click Apply to connect";
+          renderAll();
+        }
       })();
     </script>
   </body>
